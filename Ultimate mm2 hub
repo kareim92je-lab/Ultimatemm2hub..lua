@@ -1,0 +1,873 @@
+-- MM2 ULTIMATE HUB (Delta-Ready Zero-Lag Full Script)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Config = {
+	UI_Open = true,
+	ESP = {
+		Murderer = true,
+		Sheriff = true,
+		Innocent = true,
+		Players = true,
+		ShowNames = true,
+		ShowDistance = true,
+		GunDrop = true,
+	},
+	AutoLock = false,
+	AutoGrabGun = false,
+	AutoGrabReturn = false,
+	AntiAFK = true,
+	WalkSpeedEnabled = false,
+	WalkSpeed = 16,
+	ESPTransparency = 0.6,
+	OutlineTransparency = 0,
+	HideInLobby = false,
+	Colors = {
+		Murderer = Color3.fromRGB(255, 38, 38),
+		Sheriff  = Color3.fromRGB(38, 115, 255),
+		Innocent = Color3.fromRGB(45, 225, 85),
+		Player   = Color3.fromRGB(235, 235, 235),
+		Gun      = Color3.fromRGB(255, 220, 45),
+	}
+}
+
+local refreshCallbacks = {}
+local notifiedMurderer = nil
+local notifiedGun = false
+local notifyLabelRef = nil
+local notifyTask = nil
+local lastTpTime = 0
+local cachedGunPart = nil
+local isGrabbing = false
+local cachedMurdererPlayer = nil
+
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, h = pcall(gethui)
+		if ok and h then return h end
+	end
+	local okCore, core = pcall(function() return game:GetService("CoreGui") end)
+	if okCore and core then
+		local testOk = pcall(function()
+			local f = Instance.new("Folder")
+			f.Parent = core
+			f:Destroy()
+		end)
+		if testOk then return core end
+	end
+	return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+
+local function notify(text: string)
+	if not notifyLabelRef then return end
+	notifyLabelRef.Text = "  " .. text
+	notifyLabelRef.Visible = true
+	if notifyTask then pcall(task.cancel, notifyTask) end
+	notifyTask = task.delay(3, function()
+		if notifyLabelRef then notifyLabelRef.Visible = false end
+	end)
+end
+
+local function corner(p, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 8)
+	c.Parent = p
+	return c
+end
+
+local function stroke(p, col, th)
+	local s = Instance.new("UIStroke")
+	s.Color = col
+	s.Thickness = th or 1.5
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = p
+	return s
+end
+
+local function notifyRefresh()
+	for _, fn in ipairs(refreshCallbacks) do
+		pcall(fn)
+	end
+end
+
+local function isPlayerDescendant(obj: Instance): boolean
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character and obj:IsDescendantOf(plr.Character) then
+			return true
+		end
+	end
+	return false
+end
+
+local function hasGunInInventory(): boolean
+	for _, container in ipairs({LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack")}) do
+		if container then
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") then
+					local n = string.lower(item.Name)
+					if n:find("gun") or n:find("revolver") or n:find("sheriff") or n:find("pistol") then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function getRole(player: Player): string
+	local attr = player:GetAttribute("Role")
+	if typeof(attr) == "string" and attr ~= "" then
+		local low = string.lower(attr)
+		if low:find("murd") or low:find("kill") then return "Murderer" end
+		if low:find("sher") or low:find("hero") then return "Sheriff" end
+		if low:find("inno") then return "Innocent" end
+	end
+
+	if player.Team then
+		local t = string.lower(player.Team.Name)
+		if t:find("murd") or t:find("kill") then return "Murderer" end
+		if t:find("sher") or t:find("hero") then return "Sheriff" end
+		if t:find("inno") then return "Innocent" end
+	end
+
+	for _, container in ipairs({player.Character, player:FindFirstChild("Backpack")}) do
+		if container then
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") then
+					local n = string.lower(item.Name)
+					if n:find("knife") or n:find("murder") or n:find("blade") then
+						return "Murderer"
+					elseif n:find("gun") or n:find("revolver") or n:find("sheriff") or n:find("pistol") then
+						return "Sheriff"
+					end
+				end
+			end
+		end
+	end
+
+	return "Innocent"
+end
+
+local function extractGunPart(obj: Instance?): BasePart?
+	if not obj or isPlayerDescendant(obj) then return nil end
+	local lobby = Workspace:FindFirstChild("Lobby")
+	if lobby and obj:IsDescendantOf(lobby) then return nil end
+
+	local n = string.lower(obj.Name)
+	if n ~= "gundrop" and n ~= "gun_drop" then return nil end
+
+	if obj:IsA("BasePart") then return obj end
+	if obj:IsA("Model") or obj:IsA("Tool") then
+		return obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
+end
+
+local function findRealGunDrop(): BasePart?
+	local direct = Workspace:FindFirstChild("GunDrop", true)
+	if direct then
+		local p = extractGunPart(direct)
+		if p then return p end
+	end
+	return nil
+end
+
+local function scanGunDrop()
+	local ok, part = pcall(findRealGunDrop)
+	cachedGunPart = ok and part or nil
+end
+
+-- Event-driven GunDrop tracking (Zero Lag)
+Workspace.DescendantAdded:Connect(function(obj)
+	local n = string.lower(obj.Name)
+	if n == "gundrop" or n == "gun_drop" then
+		task.defer(function()
+			local part = extractGunPart(obj)
+			if part then
+				cachedGunPart = part
+			end
+		end)
+	end
+end)
+
+Workspace.DescendantRemoving:Connect(function(obj)
+	if cachedGunPart and (obj == cachedGunPart or cachedGunPart:IsDescendantOf(obj)) then
+		cachedGunPart = nil
+	end
+end)
+
+local function debugGunCandidates()
+	local found = 0
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if not isPlayerDescendant(obj) then
+			local n = string.lower(obj.Name)
+			if n:find("gun") or n:find("drop") or n:find("revolver") then
+				print("[MM2 Debug]", obj:GetFullName(), obj.ClassName)
+				found += 1
+				if found >= 25 then break end
+			end
+		end
+	end
+	notify(found > 0 and ("Logged " .. found .. " gun items to console") or "No gun candidates found")
+end
+
+local function teleportToCFrame(targetCF: CFrame, label: string)
+	if os.clock() - lastTpTime < 0.6 then return end
+	lastTpTime = os.clock()
+
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then
+		notify("Character not ready")
+		return
+	end
+
+	pcall(function()
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		char:PivotTo(targetCF)
+		root.CFrame = targetCF
+	end)
+	notify("Teleported to " .. label)
+end
+
+local function getGunParts(gunPart: BasePart): {BasePart}
+	local parts = {}
+	local rootModel = gunPart:FindFirstAncestorOfClass("Model") or gunPart:FindFirstAncestorOfClass("Tool")
+	if rootModel then
+		for _, d in ipairs(rootModel:GetDescendants()) do
+			if d:IsA("BasePart") then
+				table.insert(parts, d)
+			end
+		end
+	end
+	if #parts == 0 then
+		table.insert(parts, gunPart)
+	end
+	return parts
+end
+
+local function grabGunSmart(gunPart: BasePart)
+	if isGrabbing or hasGunInInventory() then return end
+	isGrabbing = true
+
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not root or not hum or hum.Health <= 0 then
+		isGrabbing = false
+		return
+	end
+
+	local prevCF = root.CFrame
+	local parts = getGunParts(gunPart)
+	local deadline = os.clock() + 1.4
+
+	local okLoop = pcall(function()
+		while Config.AutoGrabGun and not hasGunInInventory() and gunPart and gunPart.Parent and os.clock() < deadline do
+			char = LocalPlayer.Character
+			root = char and char:FindFirstChild("HumanoidRootPart")
+			hum = char and char:FindFirstChildOfClass("Humanoid")
+			if not root or not hum or hum.Health <= 0 then break end
+
+			local targetCF = gunPart.CFrame * CFrame.new(0, 0.1, 0)
+			hum.PlatformStand = true
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			char:PivotTo(targetCF)
+			root.CFrame = targetCF
+
+			if typeof(firetouchinterest) == "function" then
+				for _, p in ipairs(parts) do
+					pcall(function()
+						firetouchinterest(root, p, 0)
+						firetouchinterest(root, p, 1)
+					end)
+				end
+			end
+
+			local prompt = gunPart:FindFirstChildWhichIsA("ProximityPrompt", true)
+				or (gunPart.Parent and gunPart.Parent:FindFirstChildWhichIsA("ProximityPrompt", true))
+			if prompt and typeof(fireproximityprompt) == "function" then
+				pcall(fireproximityprompt, prompt)
+			end
+
+			task.wait(0.06)
+		end
+	end)
+
+	pcall(function()
+		local h = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		if h then h.PlatformStand = false end
+	end)
+
+	if okLoop and Config.AutoGrabReturn and hasGunInInventory() and LocalPlayer.Character then
+		pcall(function() LocalPlayer.Character:PivotTo(prevCF) end)
+	end
+
+	isGrabbing = false
+end
+
+local function findAnchorPart(rootObj: Instance?): BasePart?
+	if not rootObj then return nil end
+	if rootObj:IsA("BasePart") then return rootObj end
+	if rootObj:IsA("Model") then
+		if rootObj.PrimaryPart then return rootObj.PrimaryPart end
+		return rootObj:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return rootObj:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function tpToGun()
+	if not cachedGunPart or not cachedGunPart.Parent then
+		scanGunDrop()
+	end
+	if not cachedGunPart then
+		notify("GunDrop not found in map")
+		return
+	end
+	teleportToCFrame(cachedGunPart.CFrame * CFrame.new(0, 3, 0), "GunDrop")
+end
+
+local function tpToLobby()
+	local lobby = Workspace:FindFirstChild("Lobby")
+	local part = findAnchorPart(lobby)
+	if not part then
+		notify("Lobby not found")
+		return
+	end
+	teleportToCFrame(part.CFrame * CFrame.new(0, 4, 0), "Lobby")
+end
+
+local function tpToMapSpawn()
+	local lobby = Workspace:FindFirstChild("Lobby")
+	local candidates = {}
+
+	for _, obj in ipairs(Workspace:GetChildren()) do
+		if obj:IsA("Model") and obj.Name ~= "Lobby" and not Players:GetPlayerFromCharacter(obj) then
+			local spawnsFolder = obj:FindFirstChild("Spawns", true) or obj:FindFirstChild("SpawnPoints", true)
+			if spawnsFolder then
+				for _, sp in ipairs(spawnsFolder:GetDescendants()) do
+					if sp:IsA("BasePart") then
+						table.insert(candidates, sp)
+					end
+				end
+			end
+		end
+	end
+
+	if #candidates == 0 then
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("SpawnLocation") and (not lobby or not obj:IsDescendantOf(lobby)) then
+				table.insert(candidates, obj)
+			end
+		end
+	end
+
+	if #candidates == 0 then
+		notify("Map spawn not found")
+		return
+	end
+
+	local chosen = candidates[math.random(1, #candidates)]
+	teleportToCFrame(chosen.CFrame * CFrame.new(0, 4, 0), "Map Spawn")
+end
+
+local function tpToRole(targetRole: string)
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and getRole(player) == targetRole and player.Character then
+			local root = player.Character:FindFirstChild("HumanoidRootPart")
+			if root then
+				teleportToCFrame(root.CFrame * CFrame.new(0, 0, 4), targetRole)
+				return
+			end
+		end
+	end
+	notify(targetRole .. " not found")
+end
+
+local function makeDraggable(frame: GuiObject, handle: GuiObject?)
+	local dragTarget = handle or frame
+	local dragging = false
+	local dragStart, startPos
+
+	dragTarget.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+local function buildUI()
+	local parent = getGuiParent()
+	if not parent then
+		warn("No GUI parent available")
+		return
+	end
+
+	local old = parent:FindFirstChild("MM2UltimateHubGUI")
+	if old then pcall(function() old:Destroy() end) end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "MM2UltimateHubGUI"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	pcall(function() gui.IgnoreGuiInset = true end)
+	gui.Parent = parent
+
+	local neon = Color3.fromRGB(57, 255, 20)
+
+	local notif = Instance.new("TextLabel")
+	notif.Size = UDim2.new(0, 270, 0, 30)
+	notif.Position = UDim2.new(0.5, -135, 0, 18)
+	notif.BackgroundColor3 = Color3.fromRGB(10, 22, 13)
+	notif.TextColor3 = neon
+	notif.Font = Enum.Font.GothamBold
+	notif.TextSize = 12
+	notif.TextXAlignment = Enum.TextXAlignment.Left
+	notif.Visible = false
+	notif.Parent = gui
+	corner(notif, 8); stroke(notif, neon, 1.4)
+	notifyLabelRef = notif
+
+	local reopenBtn = Instance.new("TextButton")
+	reopenBtn.Size = UDim2.new(0, 128, 0, 30)
+	reopenBtn.Position = UDim2.new(0, 14, 0, 14)
+	reopenBtn.BackgroundColor3 = Color3.fromRGB(10, 22, 13)
+	reopenBtn.TextColor3 = neon
+	reopenBtn.Font = Enum.Font.GothamBlack
+	reopenBtn.TextSize = 11
+	reopenBtn.Text = "MM2 HUB [OPEN]"
+	reopenBtn.Visible = false
+	reopenBtn.Parent = gui
+	corner(reopenBtn, 8); stroke(reopenBtn, neon, 1.6)
+	makeDraggable(reopenBtn)
+
+	local main = Instance.new("Frame")
+	main.Size = UDim2.new(0, 660, 0, 345)
+	main.Position = UDim2.new(0.5, -330, 0.5, -172)
+	main.BackgroundColor3 = Color3.fromRGB(9, 18, 12)
+	main.Parent = gui
+	corner(main, 14); stroke(main, neon, 2)
+
+	local uiScale = Instance.new("UIScale")
+	uiScale.Parent = main
+	local function updateScale()
+		local cam = Workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		uiScale.Scale = math.clamp(math.min((vp.X - 24) / 660, (vp.Y - 24) / 345, 1), 0.5, 1)
+	end
+	updateScale()
+	if Workspace.CurrentCamera then
+		Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
+	end
+
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, -16, 0, 40)
+	header.Position = UDim2.new(0, 8, 0, 6)
+	header.BackgroundTransparency = 1
+	header.Parent = main
+	makeDraggable(main, header)
+
+	local badge = Instance.new("Frame")
+	badge.Size = UDim2.new(0, 30, 0, 30); badge.Position = UDim2.new(0, 4, 0, 5)
+	badge.BackgroundColor3 = Color3.fromRGB(16, 34, 20); badge.Parent = header
+	corner(badge, 15); stroke(badge, neon, 1.4)
+
+	local badgeTxt = Instance.new("TextLabel")
+	badgeTxt.Size = UDim2.fromScale(1, 1); badgeTxt.BackgroundTransparency = 1
+	badgeTxt.Text = "M"; badgeTxt.TextColor3 = neon; badgeTxt.Font = Enum.Font.GothamBlack; badgeTxt.TextSize = 14
+	badgeTxt.Parent = badge
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -90, 1, 0); title.Position = UDim2.new(0, 42, 0, 0)
+	title.BackgroundTransparency = 1; title.TextXAlignment = Enum.TextXAlignment.Center
+	title.Font = Enum.Font.GothamBlack; title.TextSize = 18; title.TextColor3 = neon
+	title.Text = "MM2 ULTIMATE HUB"; title.Parent = header
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.new(0, 32, 0, 32); closeBtn.Position = UDim2.new(1, -34, 0, 4)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(14, 30, 18); closeBtn.TextColor3 = Color3.new(1, 1, 1)
+	closeBtn.Font = Enum.Font.GothamBlack; closeBtn.TextSize = 15; closeBtn.Text = "X"
+	closeBtn.Parent = header; corner(closeBtn, 8); stroke(closeBtn, neon, 1.5)
+
+	local side = Instance.new("ScrollingFrame")
+	side.Size = UDim2.new(0, 132, 1, -60); side.Position = UDim2.new(0, 10, 0, 50)
+	side.BackgroundColor3 = Color3.fromRGB(12, 24, 15); side.Parent = main
+	side.ScrollBarThickness = 2; side.CanvasSize = UDim2.new(0, 0, 0, 260)
+	side.BorderSizePixel = 0
+	corner(side, 10); stroke(side, neon, 1.4)
+
+	local sideLay = Instance.new("UIListLayout"); sideLay.Padding = UDim.new(0, 4); sideLay.Parent = side
+	local sidePad = Instance.new("UIPadding"); sidePad.PaddingTop = UDim.new(0, 5); sidePad.PaddingLeft = UDim.new(0, 6); sidePad.PaddingRight = UDim.new(0, 6); sidePad.Parent = side
+
+	local content = Instance.new("Frame")
+	content.Size = UDim2.new(1, -158, 1, -60); content.Position = UDim2.new(0, 150, 0, 50)
+	content.BackgroundTransparency = 1; content.Parent = main
+
+	local tabs = {"Home", "ESP", "Auto", "Teleports", "Visuals", "Settings", "Info"}
+	local pages = {}
+	for i, name in ipairs(tabs) do
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 25)
+		b.BackgroundColor3 = (i == 1) and neon or Color3.fromRGB(16, 32, 20)
+		b.TextColor3 = (i == 1) and Color3.fromRGB(8, 16, 10) or Color3.new(1, 1, 1)
+		b.Font = Enum.Font.GothamBold; b.TextSize = 11; b.Text = "  " .. name; b.TextXAlignment = Enum.TextXAlignment.Left
+		b.Parent = side; corner(b, 7)
+
+		local p = Instance.new("Frame")
+		p.Size = UDim2.fromScale(1, 1); p.BackgroundTransparency = 1; p.Visible = (i == 1); p.Parent = content
+		pages[name] = p
+
+		b.MouseButton1Click:Connect(function()
+			for _, pg in pairs(pages) do pg.Visible = false end
+			p.Visible = true
+			for _, ch in ipairs(side:GetChildren()) do
+				if ch:IsA("TextButton") then
+					local act = (ch == b)
+					ch.BackgroundColor3 = act and neon or Color3.fromRGB(16, 32, 20)
+					ch.TextColor3 = act and Color3.fromRGB(8, 16, 10) or Color3.new(1, 1, 1)
+				end
+			end
+		end)
+	end
+
+	local function makeCard(parent, pos, size, lblText)
+		local f = Instance.new("Frame")
+		f.Position = pos; f.Size = size
+		f.BackgroundColor3 = Color3.fromRGB(12, 24, 15); f.Parent = parent
+		corner(f, 10); stroke(f, neon, 1.4)
+		local t = Instance.new("TextLabel")
+		t.Size = UDim2.new(1, -12, 0, 22); t.Position = UDim2.new(0, 8, 0, 4)
+		t.BackgroundTransparency = 1; t.TextXAlignment = Enum.TextXAlignment.Left
+		t.Font = Enum.Font.GothamBold; t.TextSize = 12.5; t.TextColor3 = neon; t.Text = lblText
+		t.Parent = f
+		return f
+	end
+
+	local function makeActionButton(parent, y, text, callback)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, -16, 0, 32)
+		btn.Position = UDim2.new(0, 8, 0, y)
+		btn.BackgroundColor3 = neon
+		btn.TextColor3 = Color3.fromRGB(8, 16, 10)
+		btn.Font = Enum.Font.GothamBlack
+		btn.TextSize = 12
+		btn.Text = text
+		btn.Parent = parent
+		corner(btn, 7)
+		btn.MouseButton1Click:Connect(callback)
+		return btn
+	end
+
+	local function makeToggle(parent, y, dotCol, text, getter, setter)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, -14, 0, 32); row.Position = UDim2.new(0, 7, 0, y)
+		row.BackgroundColor3 = Color3.fromRGB(20, 30, 23); row.Parent = parent; corner(row, 7)
+		if dotCol then
+			local d = Instance.new("Frame")
+			d.Size = UDim2.new(0, 15, 0, 15); d.Position = UDim2.new(0, 8, 0.5, -7.5)
+			d.BackgroundColor3 = dotCol; d.Parent = row; corner(d, 8)
+		end
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, -84, 1, 0); l.Position = UDim2.new(0, dotCol and 30 or 10, 0, 0)
+		l.BackgroundTransparency = 1; l.TextXAlignment = Enum.TextXAlignment.Left
+		l.Font = Enum.Font.GothamMedium; l.TextSize = 12; l.TextColor3 = Color3.new(1, 1, 1); l.Text = text; l.Parent = row
+		local pill = Instance.new("TextButton")
+		pill.Size = UDim2.new(0, 44, 0, 20); pill.Position = UDim2.new(1, -52, 0.5, -10); pill.Text = ""; pill.Parent = row; corner(pill, 10)
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.new(0, 16, 0, 16); knob.BackgroundColor3 = Color3.new(1, 1, 1); knob.Parent = pill; corner(knob, 8)
+		local function refresh()
+			local on = getter()
+			pill.BackgroundColor3 = on and Color3.fromRGB(45, 225, 85) or Color3.fromRGB(235, 40, 40)
+			knob.Position = on and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)
+		end
+		pill.MouseButton1Click:Connect(function()
+			setter(not getter())
+			notifyRefresh()
+		end)
+		table.insert(refreshCallbacks, refresh)
+		refresh()
+	end
+
+	local espCard  = makeCard(pages.Home, UDim2.new(0, 0, 0, 0), UDim2.new(0.55, -4, 0.66, -4), "ESP")
+	local autoCard = makeCard(pages.Home, UDim2.new(0, 0, 0.66, 3), UDim2.new(0.55, -4, 0.34, -3), "Quick Actions")
+	local visCard  = makeCard(pages.Home, UDim2.new(0.55, 4, 0, 0), UDim2.new(0.45, -4, 0.66, -4), "Visual Settings")
+	local miscCard = makeCard(pages.Home, UDim2.new(0.55, 4, 0.66, 3), UDim2.new(0.45, -4, 0.34, -3), "Misc")
+
+	makeToggle(espCard, 28, Config.Colors.Murderer, "Murderer ESP", function() return Config.ESP.Murderer end, function(v) Config.ESP.Murderer = v end)
+	makeToggle(espCard, 62, Config.Colors.Sheriff,  "Sheriff ESP",  function() return Config.ESP.Sheriff end,  function(v) Config.ESP.Sheriff = v end)
+	makeToggle(espCard, 96, Config.Colors.Innocent, "Innocent ESP", function() return Config.ESP.Innocent end, function(v) Config.ESP.Innocent = v end)
+	makeToggle(espCard, 130, Config.Colors.Gun,     "Gun Drop ESP", function() return Config.ESP.GunDrop end,  function(v) Config.ESP.GunDrop = v end)
+
+	makeToggle(autoCard, 27, nil, "Auto Lock (Q)", function() return Config.AutoLock end, function(v) Config.AutoLock = v end)
+	makeToggle(miscCard, 27, nil, "Anti-AFK",      function() return Config.AntiAFK end,  function(v) Config.AntiAFK = v end)
+
+	local espFull = makeCard(pages.ESP, UDim2.new(0, 0, 0, 0), UDim2.fromScale(1, 1), "ESP Controls")
+	makeToggle(espFull, 34, Config.Colors.Murderer, "Murderer ESP", function() return Config.ESP.Murderer end, function(v) Config.ESP.Murderer = v end)
+	makeToggle(espFull, 70, Config.Colors.Sheriff,  "Sheriff ESP",  function() return Config.ESP.Sheriff end,  function(v) Config.ESP.Sheriff = v end)
+	makeToggle(espFull, 106, Config.Colors.Innocent, "Innocent ESP", function() return Config.ESP.Innocent end, function(v) Config.ESP.Innocent = v end)
+	makeToggle(espFull, 142, Config.Colors.Gun,     "Gun Drop ESP", function() return Config.ESP.GunDrop end,  function(v) Config.ESP.GunDrop = v end)
+	makeToggle(espFull, 178, nil, "Show Names",    function() return Config.ESP.ShowNames end,    function(v) Config.ESP.ShowNames = v end)
+	makeToggle(espFull, 214, nil, "Show Distance", function() return Config.ESP.ShowDistance end, function(v) Config.ESP.ShowDistance = v end)
+
+	local autoFull = makeCard(pages.Auto, UDim2.new(0, 0, 0, 0), UDim2.fromScale(1, 1), "Combat & Movement")
+	makeToggle(autoFull, 30, nil, "Auto Lock (Q)", function() return Config.AutoLock end, function(v) Config.AutoLock = v end)
+	makeToggle(autoFull, 64, nil, "Speed Boost",  function() return Config.WalkSpeedEnabled end, function(v)
+		Config.WalkSpeedEnabled = v
+		Config.WalkSpeed = v and 24 or 16
+		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		if hum then hum.WalkSpeed = Config.WalkSpeed end
+	end)
+	makeToggle(autoFull, 98, nil, "Auto Grab Gun", function() return Config.AutoGrabGun end, function(v)
+		Config.AutoGrabGun = v
+		if v then
+			scanGunDrop()
+			if cachedGunPart and cachedGunPart.Parent then
+				task.spawn(grabGunSmart, cachedGunPart)
+			end
+		end
+	end)
+	makeToggle(autoFull, 132, nil, "Return After Grab", function() return Config.AutoGrabReturn end, function(v) Config.AutoGrabReturn = v end)
+
+	makeActionButton(autoFull, 170, "TP TO GUN DROP", tpToGun)
+	makeActionButton(autoFull, 208, "DEBUG GUN (CONSOLE)", debugGunCandidates)
+
+	local tpCard = makeCard(pages.Teleports, UDim2.new(0, 0, 0, 0), UDim2.fromScale(1, 1), "Teleports")
+	makeActionButton(tpCard, 34,  "TP TO GUN DROP", tpToGun)
+	makeActionButton(tpCard, 76,  "TP TO LOBBY", tpToLobby)
+	makeActionButton(tpCard, 118, "TP TO MAP SPAWN", tpToMapSpawn)
+	makeActionButton(tpCard, 160, "TP TO MURDERER", function() tpToRole("Murderer") end)
+	makeActionButton(tpCard, 202, "TP TO SHERIFF", function() tpToRole("Sheriff") end)
+
+	local palette = {
+		Color3.fromRGB(255,38,38), Color3.fromRGB(38,115,255), Color3.fromRGB(45,225,85),
+		Color3.fromRGB(255,220,45), Color3.fromRGB(165,65,255), Color3.fromRGB(40,225,255)
+	}
+	local slots = {"Murderer", "Sheriff", "Innocent", "Gun"}
+	local sIdx = 1
+	local function buildColorControls(parent)
+		local slotBtn = Instance.new("TextButton")
+		slotBtn.Size = UDim2.new(1, -16, 0, 26); slotBtn.Position = UDim2.new(0, 8, 0, 32)
+		slotBtn.BackgroundColor3 = Color3.fromRGB(22, 34, 26); slotBtn.TextColor3 = Color3.new(1,1,1)
+		slotBtn.Font = Enum.Font.GothamBold; slotBtn.TextSize = 11.5; slotBtn.Text = "Color Slot: Murderer"
+		slotBtn.Parent = parent; corner(slotBtn, 6)
+		slotBtn.MouseButton1Click:Connect(function()
+			sIdx = (sIdx % #slots) + 1
+			slotBtn.Text = "Color Slot: " .. slots[sIdx]
+		end)
+
+		local swHolder = Instance.new("Frame")
+		swHolder.Size = UDim2.new(1, -16, 0, 28); swHolder.Position = UDim2.new(0, 8, 0, 66)
+		swHolder.BackgroundTransparency = 1; swHolder.Parent = parent
+		local swLay = Instance.new("UIListLayout"); swLay.FillDirection = Enum.FillDirection.Horizontal; swLay.Padding = UDim.new(0, 5); swLay.Parent = swHolder
+		for _, col in ipairs(palette) do
+			local b = Instance.new("TextButton")
+			b.Size = UDim2.new(0, 32, 1, 0); b.BackgroundColor3 = col; b.Text = ""; b.Parent = swHolder; corner(b, 5)
+			b.MouseButton1Click:Connect(function()
+				Config.Colors[slots[sIdx]] = col
+				notify("Updated " .. slots[sIdx] .. " color")
+			end)
+		end
+	end
+	buildColorControls(visCard)
+	local visFull = makeCard(pages.Visuals, UDim2.new(0, 0, 0, 0), UDim2.fromScale(1, 1), "Visual Settings")
+	buildColorControls(visFull)
+
+	local setCard = makeCard(pages.Settings, UDim2.new(0, 0, 0, 0), UDim2.fromScale(1, 1), "Settings")
+	makeToggle(setCard, 36, nil, "Hide In Lobby", function() return Config.HideInLobby end, function(v) Config.HideInLobby = v end)
+	makeToggle(setCard, 74, nil, "Anti-AFK",      function() return Config.AntiAFK end,  function(v) Config.AntiAFK = v end)
+
+	local infoCard = makeCard(pages.Info, UDim2.new(0, 0, 0, 0), UDim2.fromScale(1, 1), "Info")
+	local infoLbl = Instance.new("TextLabel")
+	infoLbl.Size = UDim2.new(1, -20, 1, -36); infoLbl.Position = UDim2.new(0, 10, 0, 30)
+	infoLbl.BackgroundTransparency = 1; infoLbl.TextXAlignment = Enum.TextXAlignment.Left; infoLbl.TextYAlignment = Enum.TextYAlignment.Top
+	infoLbl.Font = Enum.Font.Gotham; infoLbl.TextSize = 13; infoLbl.TextColor3 = Color3.new(1,1,1)
+	infoLbl.Text = "• RightShift: Open/Close Hub\n• Q: Toggle Auto Lock\n• Zero-Lag Event Tracking\n• Teleports: GunDrop, Lobby, Map Spawn, Murderer, Sheriff"
+	infoLbl.Parent = infoCard
+
+	local function setOpen(v)
+		Config.UI_Open = v
+		main.Visible = v
+		reopenBtn.Visible = not v
+	end
+	closeBtn.MouseButton1Click:Connect(function() setOpen(false) end)
+	reopenBtn.MouseButton1Click:Connect(function() setOpen(true) end)
+
+	UserInputService.InputBegan:Connect(function(input, gp)
+		if gp then return end
+		if input.KeyCode == Enum.KeyCode.RightShift then setOpen(not Config.UI_Open) end
+		if input.KeyCode == Enum.KeyCode.Q then
+			Config.AutoLock = not Config.AutoLock
+			notify("Auto Lock: " .. (Config.AutoLock and "ON" or "OFF"))
+			notifyRefresh()
+		end
+	end)
+end
+
+local okUI, errUI = pcall(buildUI)
+if not okUI then warn("buildUI error:", errUI) end
+
+-- Initial scan once
+scanGunDrop()
+
+LocalPlayer.Idled:Connect(function()
+	if Config.AntiAFK then
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end
+end)
+
+-- Lightweight ESP & State Loop (4 times/sec instead of 60 times/sec)
+task.spawn(function()
+	while true do
+		pcall(function()
+			local cam = Workspace.CurrentCamera
+			local inLobby = Config.HideInLobby and (Workspace:FindFirstChild("Lobby") ~= nil)
+			local currentMurderer = nil
+			local currentMurdererPlr = nil
+
+			for _, player in ipairs(Players:GetPlayers()) do
+				if player ~= LocalPlayer and player.Character then
+					local role = getRole(player)
+					if role == "Murderer" then
+						currentMurderer = player.Name
+						currentMurdererPlr = player
+					end
+
+					local col = Config.Colors[role] or Config.Colors.Player
+					local enabled = (not inLobby) and (
+						(role == "Murderer" and Config.ESP.Murderer)
+						or (role == "Sheriff" and Config.ESP.Sheriff)
+						or (role == "Innocent" and (Config.ESP.Innocent or Config.ESP.Players))
+					)
+
+					local hl = player.Character:FindFirstChild("MM2_HL")
+					if not hl then
+						hl = Instance.new("Highlight")
+						hl.Name = "MM2_HL"
+						hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+						hl.FillTransparency = Config.ESPTransparency
+						hl.OutlineTransparency = Config.OutlineTransparency
+						hl.Parent = player.Character
+					end
+					if hl.Enabled ~= enabled then hl.Enabled = enabled end
+					if hl.FillColor ~= col then hl.FillColor = col end
+					if hl.OutlineColor ~= col then hl.OutlineColor = col end
+
+					local root = player.Character:FindFirstChild("HumanoidRootPart")
+					if root and cam then
+						local tag = root:FindFirstChild("MM2_Tag")
+						if not tag then
+							tag = Instance.new("BillboardGui")
+							tag.Name = "MM2_Tag"
+							tag.AlwaysOnTop = true
+							tag.Size = UDim2.new(0, 150, 0, 26)
+							tag.StudsOffset = Vector3.new(0, 3.2, 0)
+							tag.Parent = root
+
+							local lbl = Instance.new("TextLabel")
+							lbl.Name = "Text"
+							lbl.Size = UDim2.fromScale(1, 1)
+							lbl.BackgroundTransparency = 1
+							lbl.Font = Enum.Font.GothamBold
+							lbl.TextScaled = true
+							lbl.TextStrokeTransparency = 0.25
+							lbl.Parent = tag
+						end
+
+						local lbl = tag:FindFirstChild("Text")
+						local showTag = enabled and (Config.ESP.ShowNames or Config.ESP.ShowDistance)
+						tag.Enabled = showTag
+						if showTag and lbl then
+							local parts = {}
+							if Config.ESP.ShowNames then table.insert(parts, player.Name) end
+							table.insert(parts, "[" .. role .. "]")
+							if Config.ESP.ShowDistance then
+								local dist = math.floor((root.Position - cam.CFrame.Position).Magnitude)
+								table.insert(parts, tostring(dist) .. "m")
+							end
+							lbl.Text = table.concat(parts, " ")
+							lbl.TextColor3 = col
+						end
+					end
+				end
+			end
+
+			cachedMurdererPlayer = currentMurdererPlr
+
+			if currentMurderer and currentMurderer ~= notifiedMurderer then
+				notifiedMurderer = currentMurderer
+				notify("Murderer detected: " .. currentMurderer)
+			end
+
+			local gunPart = (cachedGunPart and cachedGunPart.Parent) and cachedGunPart or nil
+			if gunPart then
+				if not notifiedGun then
+					notifiedGun = true
+					notify("Gun dropped!")
+				end
+				local hl = gunPart:FindFirstChild("MM2_GunHL")
+				if not hl then
+					hl = Instance.new("Highlight")
+					hl.Name = "MM2_GunHL"
+					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					hl.FillTransparency = 0.35
+					hl.Parent = gunPart
+				end
+				hl.FillColor = Config.Colors.Gun
+				hl.OutlineColor = Config.Colors.Gun
+				hl.Enabled = Config.ESP.GunDrop
+
+				if Config.AutoGrabGun and not isGrabbing and not hasGunInInventory() then
+					task.spawn(grabGunSmart, gunPart)
+				end
+			else
+				notifiedGun = false
+			end
+
+			local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if hum and Config.WalkSpeedEnabled and hum.WalkSpeed ~= Config.WalkSpeed then
+				hum.WalkSpeed = Config.WalkSpeed
+			end
+		end)
+		task.wait(0.25)
+	end
+end)
+
+-- RenderStepped ONLY for smooth AutoLock
+RunService.RenderStepped:Connect(function()
+	if not Config.AutoLock then return end
+	local cam = Workspace.CurrentCamera
+	local plr = cachedMurdererPlayer
+	if cam and plr and plr.Character then
+		local head = plr.Character:FindFirstChild("Head")
+		if head then
+			cam.CFrame = CFrame.lookAt(cam.CFrame.Position, head.Position)
+		end
+	end
+end)
